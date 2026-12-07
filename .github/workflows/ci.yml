@@ -1,0 +1,58 @@
+name: Actions CI
+
+# Self-check for the reusable actions in this repo:
+# - lint: actionlint (+ shellcheck on embedded run blocks) — runs anywhere
+# - smoke: exercises both composites against the live Verdaccio/Zot registries,
+#   which requires LAN-internal hostnames — runs on the self-hosted runner
+#
+# SECURITY: the smoke job must NEVER run on pull_request. This is a public
+# repo; a PR-triggered job on a self-hosted runner lets any fork execute
+# arbitrary code on homelab hardware. The pull_request trigger exists only for
+# the GitHub-hosted lint job; smoke is guarded by an `if:` so it runs on
+# push-to-main and manual dispatch only.
+
+on:
+  push:
+    branches: [main]
+    paths: ['actions/**', '.github/workflows/**']
+  pull_request:
+    paths: ['actions/**', '.github/workflows/**']
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install actionlint (pinned)
+        run: |
+          curl -sSL https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz | tar -xz actionlint
+
+      - name: Lint workflows and actions (uses shellcheck when present)
+        run: ./actionlint -color
+
+  smoke:
+    runs-on: self-hosted
+    needs: lint
+    # Never run on pull_request — see security note at top.
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Smoke setup-npm (no install — repo has no package.json)
+        uses: ./actions/setup-npm
+        with:
+          npm-token: ${{ secrets.NPM_TOKEN }}
+          cache: ''
+          install: false
+
+      - name: Smoke setup-docker
+        uses: ./actions/setup-docker
+        with:
+          username: ${{ secrets.ZOT_USERNAME }}
+          api-key: ${{ secrets.ZOT_TOKEN }}
+
+      - name: Log out of Zot
+        if: always()
+        run: docker logout "$ZOT_HOST" || true

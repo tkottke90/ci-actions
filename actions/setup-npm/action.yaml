@@ -1,0 +1,88 @@
+name: 'Setup npm (Verdaccio)'
+description: >
+  Installs Node, authenticates npm against the homelab Verdaccio registry,
+  verifies the token, and installs dependencies. Expects NPM_TOKEN as a repo
+  secret (pushed by Infisical).
+
+inputs:
+  npm-token:
+    description: 'Verdaccio auth token — pass secrets.NPM_TOKEN (pushed by Infisical)'
+    required: false
+    default: ''
+  node-version:
+    description: 'Node.js version for actions/setup-node'
+    required: false
+    default: '24'
+  registry-host:
+    description: 'Verdaccio host (bare host or URL). Defaults to vars.NPM_DOMAIN, else npm.artifacts.tdkottke.com.'
+    required: false
+    default: ''
+  cache:
+    description: 'setup-node cache strategy. Requires a lockfile; set to empty string to disable.'
+    required: false
+    default: 'npm'
+  verify:
+    description: 'Run npm whoami to verify registry auth before installing'
+    required: false
+    default: 'true'
+  install:
+    description: 'Run npm ci after setup'
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ inputs.cache }}
+
+    - name: Configure Verdaccio registry
+      shell: bash
+      env:
+        NPM_TOKEN: ${{ inputs.npm-token }}
+        REGISTRY_HOST_INPUT: ${{ inputs.registry-host }}
+        NPM_DOMAIN_VAR: ${{ vars.NPM_DOMAIN }}
+      run: |
+        set -euo pipefail
+
+        # Resolve host: explicit input -> vars.NPM_DOMAIN -> built-in default
+        host="$REGISTRY_HOST_INPUT"
+        if [ -z "$host" ]; then host="$NPM_DOMAIN_VAR"; fi
+        if [ -z "$host" ]; then host="npm.artifacts.tdkottke.com"; fi
+
+        # Normalize: accept legacy full-URL values, strip trailing slash
+        host="${host#*://}"
+        host="${host%/}"
+
+        if [ -z "$NPM_TOKEN" ]; then
+          echo "::error::NPM_TOKEN is missing. Register this repo in Infisical (project 'homelab', env 'production') so NPM_TOKEN syncs into the repo's Actions secrets, then pass it to this action via the npm-token input (secrets.NPM_TOKEN)."
+          exit 1
+        fi
+
+        # Write a job-scoped npmrc in RUNNER_TEMP (wiped at job end) instead of
+        # ~/.npmrc, so the token never persists on self-hosted runners.
+        npmrc="$RUNNER_TEMP/.npmrc"
+        {
+          echo "registry=https://${host}/"
+          echo "save-exact=true"
+          echo "//${host}/:_authToken=${NPM_TOKEN}"
+        } > "$npmrc"
+        echo "NPM_CONFIG_USERCONFIG=$npmrc" >> "$GITHUB_ENV"
+        echo "npm registry: https://${host}/"
+
+    - name: Verify registry auth
+      if: inputs.verify == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! npm whoami; then
+          echo "::error::npm whoami failed against Verdaccio — NPM_TOKEN is invalid or expired. Rotate it in Infisical and re-sync."
+          exit 1
+        fi
+
+    - name: Install dependencies
+      if: inputs.install == 'true'
+      shell: bash
+      run: npm ci

@@ -1,0 +1,51 @@
+name: Node Task
+
+# Reusable workflow: checkout + Verdaccio npm setup + one npm task.
+# Consumers get a full CI job for any npm script in three lines.
+
+on:
+  workflow_call:
+    inputs:
+      task:
+        description: 'npm script to run (lint | test | build | format | ...)'
+        required: true
+        type: string
+      node-version:
+        description: 'Node.js version'
+        required: false
+        default: '24'
+        type: string
+      registry-host:
+        description: 'Override Verdaccio host (defaults to vars.NPM_DOMAIN, else npm.artifacts.tdkottke.com)'
+        required: false
+        default: ''
+        type: string
+      runs-on:
+        description: 'Runner label(s) — e.g. ubuntu-latest or self-hosted'
+        required: false
+        default: 'ubuntu-latest'
+        type: string
+
+jobs:
+  task:
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: tkottke90/ci-actions/actions/setup-npm@v1
+        with:
+          npm-token: ${{ secrets.NPM_TOKEN }}
+          node-version: ${{ inputs.node-version }}
+          registry-host: ${{ inputs.registry-host }}
+
+      - name: Run task
+        env:
+          TASK: ${{ inputs.task }}
+        run: |
+          set -euo pipefail
+          # Guard against shell metacharacters in the task name
+          if [[ ! "$TASK" =~ ^[a-zA-Z0-9:_@/^-]+$ ]]; then
+            echo "::error::Invalid task name: $TASK"
+            exit 1
+          fi
+          npm run "$TASK"
