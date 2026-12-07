@@ -48,4 +48,10 @@ jobs:
             echo "::error::Invalid task name: $TASK"
             exit 1
           fi
-          npm run "$TASK"
+
+          # Warn when no task exists (TASK is read from env, never interpolated into the JS)
+          if ! node -e 'const s = require("./package.json").scripts || {}; process.exit(Object.hasOwn(s, process.env.TASK) ? 0 : 1)'; then
+            echo "::warning::No \"$TASK\" script found in package.json scripts — skipping (npm run --if-present)"
+          fi
+
+          npm run "$TASK" --if-present
