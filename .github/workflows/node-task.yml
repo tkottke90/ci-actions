@@ -16,7 +16,7 @@ on:
         default: '24'
         type: string
       registry-host:
-        description: 'Override Verdaccio host (defaults to vars.NPM_DOMAIN, else npm.artifacts.tdkottke.com)'
+        description: 'Override Verdaccio host (defaults to the caller repo''s vars.NPM_DOMAIN, else npm.artifacts.tdkottke.com)'
         required: false
         default: ''
         type: string
@@ -36,7 +36,7 @@ jobs:
         with:
           npm-token: ${{ secrets.NPM_TOKEN }}
           node-version: ${{ inputs.node-version }}
-          registry-host: ${{ inputs.registry-host }}
+          registry-host: ${{ inputs.registry-host || vars.NPM_DOMAIN }}
 
       - name: Run task
         env:

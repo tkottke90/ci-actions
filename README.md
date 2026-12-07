@@ -44,6 +44,10 @@ Secrets are pushed into each repo by Infisical (project `homelab`, env
 `production`) with these canonical names. The actions fail loudly — with
 remediation instructions — when one is missing.
 
+Composite actions cannot read the `secrets` or `vars` contexts, so consumers
+pass them as inputs (e.g. `registry-host: ${{ vars.NPM_DOMAIN }}`) or export
+the vars as job/workflow `env:`. The `node-task.yml` workflow does this itself.
+
 | Name | Type | Notes |
 |---|---|---|
 | `NPM_DOMAIN` | var | Verdaccio host, bare host form (optional — default is built in) |

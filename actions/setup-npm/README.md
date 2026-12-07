@@ -16,7 +16,8 @@ lint, test, format) — never the environment.
 
 The repo's Actions secrets must include `NPM_TOKEN` (pushed by Infisical,
 project `homelab`, env `production`). A repo/org variable `NPM_DOMAIN` is
-optional — the registry host defaults to `npm.artifacts.tdkottke.com`.
+optional — the registry host defaults to `npm.artifacts.tdkottke.com`. If you
+set it, pass it in (see Notes): composite actions cannot read `vars` directly.
 
 ## Usage
 
@@ -52,15 +53,19 @@ jobs:
 |---|---|---|
 | `npm-token` | — | Verdaccio token — pass `secrets.NPM_TOKEN` (Infisical-synced) |
 | `node-version` | `24` | Node.js version |
-| `registry-host` | `vars.NPM_DOMAIN` → `npm.artifacts.tdkottke.com` | Bare registry host; full URLs are normalized |
+| `registry-host` | `$NPM_DOMAIN` env → `npm.artifacts.tdkottke.com` | Bare registry host — pass `vars.NPM_DOMAIN`; full URLs are normalized |
 | `cache` | `npm` | setup-node cache strategy; set to empty string if the repo has no lockfile |
 | `verify` | `true` | Run `npm whoami` before installing |
 | `install` | `true` | Run `npm ci` after setup |
 
 ## Notes
 
-- Composite actions cannot read the `secrets` context, so the token must be
-  passed explicitly — this keeps each repo's usage one line and self-documenting.
+- Composite actions cannot read the `secrets` **or `vars`** contexts, so the
+  token must be passed explicitly — this keeps each repo's usage one line and
+  self-documenting. To honor a repo/org `NPM_DOMAIN` variable, either pass
+  `registry-host: ${{ vars.NPM_DOMAIN }}` or export it at job/workflow level
+  (`env: { NPM_DOMAIN: ${{ vars.NPM_DOMAIN }} }`). The `node-task.yml`
+  reusable workflow does this for you.
 - The npmrc lives in `$RUNNER_TEMP` and `NPM_CONFIG_USERCONFIG` is exported via
   `$GITHUB_ENV`, so every subsequent step in the job (including `npm publish`)
   uses it. `$RUNNER_TEMP` is wiped when the job ends, so the token never

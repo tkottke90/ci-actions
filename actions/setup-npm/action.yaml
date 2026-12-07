@@ -14,7 +14,7 @@ inputs:
     required: false
     default: '24'
   registry-host:
-    description: 'Verdaccio host (bare host or URL). Defaults to vars.NPM_DOMAIN, else npm.artifacts.tdkottke.com.'
+    description: 'Verdaccio host (bare host or URL) — pass vars.NPM_DOMAIN. Falls back to the NPM_DOMAIN env var, else npm.artifacts.tdkottke.com.'
     required: false
     default: ''
   cache:
@@ -43,13 +43,14 @@ runs:
       env:
         NPM_TOKEN: ${{ inputs.npm-token }}
         REGISTRY_HOST_INPUT: ${{ inputs.registry-host }}
-        NPM_DOMAIN_VAR: ${{ vars.NPM_DOMAIN }}
       run: |
         set -euo pipefail
 
-        # Resolve host: explicit input -> vars.NPM_DOMAIN -> built-in default
+        # Resolve host: explicit input -> NPM_DOMAIN env var -> built-in default.
+        # Composite actions cannot read the vars context, so callers pass
+        # vars.NPM_DOMAIN via the registry-host input or a job/workflow env var.
         host="$REGISTRY_HOST_INPUT"
-        if [ -z "$host" ]; then host="$NPM_DOMAIN_VAR"; fi
+        if [ -z "$host" ]; then host="${NPM_DOMAIN:-}"; fi
         if [ -z "$host" ]; then host="npm.artifacts.tdkottke.com"; fi
 
         # Normalize: accept legacy full-URL values, strip trailing slash

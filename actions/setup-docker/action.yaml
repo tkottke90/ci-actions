@@ -14,7 +14,7 @@ inputs:
     required: false
     default: ''
   registry-host:
-    description: 'Zot host (bare host or URL). Defaults to vars.ZOT_DOMAIN, then legacy vars.ZOT_URL, else docker.artifacts.tdkottke.com.'
+    description: 'Zot host (bare host or URL) — pass vars.ZOT_DOMAIN. Falls back to the ZOT_DOMAIN env var, then legacy ZOT_URL env var, else docker.artifacts.tdkottke.com.'
     required: false
     default: ''
 
@@ -31,12 +31,14 @@ runs:
       shell: bash
       env:
         REGISTRY_HOST_INPUT: ${{ inputs.registry-host }}
-        ZOT_DOMAIN_VAR: ${{ vars.ZOT_DOMAIN }}
-        ZOT_URL_VAR: ${{ vars.ZOT_URL }}
       run: |
         set -euo pipefail
 
-        # Resolve host: explicit input -> vars.ZOT_DOMAIN -> legacy vars.ZOT_URL -> built-in default
+        # Resolve host: explicit input -> ZOT_DOMAIN env var -> legacy ZOT_URL env var -> built-in default.
+        # Composite actions cannot read the vars context, so callers pass
+        # vars.ZOT_DOMAIN via the registry-host input or a job/workflow env var.
+        ZOT_DOMAIN_VAR="${ZOT_DOMAIN:-}"
+        ZOT_URL_VAR="${ZOT_URL:-}"
         host="$REGISTRY_HOST_INPUT"
         if [ -z "$host" ] && [ -n "$ZOT_DOMAIN_VAR" ]; then
           host="$ZOT_DOMAIN_VAR"
