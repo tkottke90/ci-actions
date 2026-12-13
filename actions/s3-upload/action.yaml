@@ -1,0 +1,409 @@
+name: 'S3 Upload'
+description: >
+  Uploads a file or directory to an S3-compatible bucket (MinIO via provider
+  's3', or DigitalOcean Spaces via provider 'do-spaces') with the aws CLI,
+  straight from the runner's disk — nothing is stored as a GitHub Actions
+  artifact. Content-agnostic: Playwright reports, static sites, HTML
+  documents, anything. Expects S3_* or DO_SPACES_* secrets/vars (pushed by
+  Infisical).
+
+inputs:
+  provider:
+    description: "'s3' (any S3-compatible server, e.g. MinIO) or 'do-spaces'. Selects defaults and which env vars (S3_* or DO_SPACES_*) are used as fallbacks."
+    required: false
+    default: 's3'
+  source:
+    description: 'Local file or directory to upload'
+    required: true
+  destination:
+    description: "Key prefix inside the bucket (e.g. 'playwright/my-repo'). Files keep their relative paths beneath it. Use '/' to target the bucket root explicitly."
+    required: false
+    default: ''
+  unique-suffix:
+    description: "Append '/<UTC timestamp>-<short sha>' to destination so every run gets its own prefix"
+    required: false
+    default: 'false'
+  mode:
+    description: "'copy' uploads and overwrites, leaving other objects alone. 'sync' mirrors a directory: unchanged files are skipped and remote objects missing locally are DELETED under destination."
+    required: false
+    default: 'copy'
+  access-key-id:
+    description: 'Access key — pass secrets.S3_ACCESS_KEY_ID or secrets.DO_SPACES_ACCESS_KEY_ID'
+    required: false
+    default: ''
+  secret-access-key:
+    description: 'Secret key — pass secrets.S3_SECRET_ACCESS_KEY or secrets.DO_SPACES_SECRET_ACCESS_KEY'
+    required: false
+    default: ''
+  bucket:
+    description: 'Bucket / Space name. Falls back to the S3_BUCKET or DO_SPACES_BUCKET env var.'
+    required: false
+    default: ''
+  region:
+    description: "Region. Falls back to S3_REGION / DO_SPACES_REGION env var. s3 default: us-east-1. Required for do-spaces (e.g. nyc3)."
+    required: false
+    default: ''
+  endpoint:
+    description: "S3 API endpoint, scheme://host[:port] with no path. Falls back to S3_ENDPOINT / DO_SPACES_ENDPOINT env var. Required for s3; do-spaces derives https://<region>.digitaloceanspaces.com."
+    required: false
+    default: ''
+  public-url:
+    description: "Base URL used to build the url outputs (e.g. a CDN or custom domain). Falls back to S3_PUBLIC_URL / DO_SPACES_PUBLIC_URL env var. Default: <endpoint>/<bucket> for s3, https://<bucket>.<region>.digitaloceanspaces.com for do-spaces."
+    required: false
+    default: ''
+  addressing-style:
+    description: "'path' (host/bucket/key) or 'virtual' (bucket.host/key). Default: path for s3, virtual for do-spaces."
+    required: false
+    default: ''
+  acl:
+    description: "Canned ACL sent with each object (e.g. public-read, private), or 'none' to send none. Default: none for s3 (bucket policy decides), public-read for do-spaces (Spaces objects are private by default)."
+    required: false
+    default: ''
+  cache-control:
+    description: 'Cache-Control header for uploaded objects (all files, or non-HTML files when html-cache-control is set)'
+    required: false
+    default: ''
+  html-cache-control:
+    description: "Cache-Control header for *.html / *.htm files only (e.g. 'no-cache' so a static site deploy is visible immediately)"
+    required: false
+    default: ''
+  entrypoint:
+    description: "File appended to the prefix URL to build the url output for directory uploads. Set to '' to point url at the prefix itself."
+    required: false
+    default: 'index.html'
+  ttl-days:
+    description: "s3 provider only: tag every uploaded object '<ttl-tag-key>=<N>d' for a bucket lifecycle rule to expire. Ignored (with a warning) for do-spaces, whose lifecycle rules filter by prefix only."
+    required: false
+    default: ''
+  ttl-tag-key:
+    description: 'Tag key used for ttl-days. Must match the bucket lifecycle rule.'
+    required: false
+    default: 'ttl'
+  if-no-files-found:
+    description: "Behavior when source is missing or empty: 'error', 'warn' or 'ignore' (the last two skip the upload)"
+    required: false
+    default: 'error'
+  pr-comment:
+    description: 'Title for a sticky PR comment linking to the upload (one comment per title, updated on each run). Empty = no comment. Only runs on pull_request events; the job needs pull-requests: write.'
+    required: false
+    default: ''
+  pr-comment-body:
+    description: "Extra markdown placed in the PR comment above the link (e.g. '**Status:** failure')"
+    required: false
+    default: ''
+
+outputs:
+  uploaded:
+    description: "'true' if files were uploaded, 'false' if skipped (missing source with if-no-files-found warn/ignore)"
+    value: ${{ steps.resolve.outputs.skip == 'true' && 'false' || 'true' }}
+  url:
+    description: 'Public URL of the uploaded file, or of <prefix>/<entrypoint> for a directory'
+    value: ${{ steps.resolve.outputs.url }}
+  prefix-url:
+    description: 'Public URL of the destination prefix'
+    value: ${{ steps.resolve.outputs.prefix-url }}
+  key-prefix:
+    description: 'Resolved key prefix (destination + unique suffix)'
+    value: ${{ steps.resolve.outputs.key-prefix }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve upload configuration
+      id: resolve
+      shell: bash
+      env:
+        PROVIDER: ${{ inputs.provider }}
+        SOURCE: ${{ inputs.source }}
+        DESTINATION: ${{ inputs.destination }}
+        UNIQUE_SUFFIX: ${{ inputs.unique-suffix }}
+        MODE: ${{ inputs.mode }}
+        BUCKET_INPUT: ${{ inputs.bucket }}
+        REGION_INPUT: ${{ inputs.region }}
+        ENDPOINT_INPUT: ${{ inputs.endpoint }}
+        PUBLIC_URL_INPUT: ${{ inputs.public-url }}
+        STYLE_INPUT: ${{ inputs.addressing-style }}
+        ACL_INPUT: ${{ inputs.acl }}
+        ENTRYPOINT: ${{ inputs.entrypoint }}
+        TTL_DAYS: ${{ inputs.ttl-days }}
+        TTL_TAG_KEY: ${{ inputs.ttl-tag-key }}
+        IF_NO_FILES_FOUND: ${{ inputs.if-no-files-found }}
+      run: |
+        set -euo pipefail
+
+        fail() { echo "::error::$*"; exit 1; }
+
+        case "$PROVIDER" in
+          s3) prefix=S3 ;;
+          do-spaces) prefix=DO_SPACES ;;
+          *) fail "provider must be 's3' or 'do-spaces', got '$PROVIDER'" ;;
+        esac
+        case "$MODE" in copy|sync) ;; *) fail "mode must be 'copy' or 'sync', got '$MODE'" ;; esac
+        case "$IF_NO_FILES_FOUND" in error|warn|ignore) ;; *) fail "if-no-files-found must be 'error', 'warn' or 'ignore', got '$IF_NO_FILES_FOUND'" ;; esac
+
+        # Composite actions cannot read the vars context, so callers pass vars
+        # as inputs or export them as job/workflow env (S3_* / DO_SPACES_*).
+        env_fallback() { local name="${prefix}_$1"; printf '%s' "${!name:-}"; }
+        bucket="${BUCKET_INPUT:-$(env_fallback BUCKET)}"
+        region="${REGION_INPUT:-$(env_fallback REGION)}"
+        endpoint="${ENDPOINT_INPUT:-$(env_fallback ENDPOINT)}"
+        public_url="${PUBLIC_URL_INPUT:-$(env_fallback PUBLIC_URL)}"
+
+        [ -n "$bucket" ] || fail "No bucket resolved — set the repo/org var ${prefix}_BUCKET (pushed by Infisical) and pass it via the bucket input."
+
+        # --- Provider defaults ------------------------------------------------
+        if [ "$PROVIDER" = do-spaces ]; then
+          [ -n "$region" ] || fail "No DO Spaces region resolved — set the repo/org var DO_SPACES_REGION (e.g. nyc3) and pass it via the region input."
+          endpoint="${endpoint:-https://${region}.digitaloceanspaces.com}"
+          style="${STYLE_INPUT:-virtual}"
+          acl="${ACL_INPUT:-public-read}"
+        else
+          [ -n "$endpoint" ] || fail "No S3 endpoint resolved — set the repo/org var S3_ENDPOINT (e.g. https://s3.example.com) and pass it via the endpoint input."
+          region="${region:-us-east-1}"
+          style="${STYLE_INPUT:-path}"
+          acl="${ACL_INPUT:-none}"
+        fi
+        case "$style" in path|virtual) ;; *) fail "addressing-style must be 'path' or 'virtual', got '$style'" ;; esac
+
+        # --- Endpoint: scheme://host[:port], no path ---------------------------
+        case "$endpoint" in *://*) ;; *) endpoint="https://${endpoint}" ;; esac
+        endpoint="${endpoint%/}"
+        proto="${endpoint%%://*}"
+        host="${endpoint#*://}"
+        case "$host" in */*) fail "endpoint must be scheme://host[:port] without a path (got '$endpoint') — put the bucket name in ${prefix}_BUCKET instead." ;; esac
+
+        if [ -z "$public_url" ]; then
+          if [ "$PROVIDER" = do-spaces ]; then
+            public_url="https://${bucket}.${region}.digitaloceanspaces.com"
+          elif [ "$style" = virtual ]; then
+            public_url="${proto}://${bucket}.${host}"
+          else
+            public_url="${endpoint}/${bucket}"
+          fi
+        fi
+        public_url="${public_url%/}"
+
+        # --- Source ------------------------------------------------------------
+        source_path="$SOURCE"
+        while [ "${#source_path}" -gt 1 ] && [ "${source_path%/}" != "$source_path" ]; do source_path="${source_path%/}"; done
+        kind=""
+        if [ -f "$source_path" ]; then
+          kind="file"
+        elif [ -d "$source_path" ] && [ -n "$(find "$source_path" -type f -print -quit)" ]; then
+          kind=dir
+        fi
+
+        if [ -z "$kind" ]; then
+          msg="source '$SOURCE' does not exist or contains no files"
+          case "$IF_NO_FILES_FOUND" in
+            error) fail "$msg" ;;
+            warn) echo "::warning::$msg — skipping upload" ;;
+            ignore) echo "$msg — skipping upload" ;;
+          esac
+          {
+            echo "skip=true"
+            echo "url="
+            echo "prefix-url="
+            echo "key-prefix="
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # --- Destination ---------------------------------------------------------
+        key_prefix="$DESTINATION"
+        while [ "${key_prefix#/}" != "$key_prefix" ]; do key_prefix="${key_prefix#/}"; done
+        while [ "${key_prefix%/}" != "$key_prefix" ]; do key_prefix="${key_prefix%/}"; done
+
+        if [ "$UNIQUE_SUFFIX" = true ]; then
+          suffix="$(date -u +%Y-%m-%d_%H-%M-%SZ)-${GITHUB_SHA:0:7}"
+          key_prefix="${key_prefix:+$key_prefix/}$suffix"
+        fi
+
+        if [ "$MODE" = sync ]; then
+          [ "$kind" = dir ] || fail "mode 'sync' requires a directory source; use mode 'copy' for a single file."
+          # Guard: sync --delete against the bucket root removes everything
+          # else in the bucket, so require an explicit '/' to opt in.
+          if [ -z "$key_prefix" ] && [ "$DESTINATION" != "/" ]; then
+            fail "mode 'sync' deletes remote objects missing locally — set destination to a prefix, or to '/' to sync the whole bucket deliberately."
+          fi
+        fi
+
+        prefix_url="${public_url}${key_prefix:+/$key_prefix}"
+        object_key=""
+        if [ "$kind" = file ]; then
+          object_key="${key_prefix:+$key_prefix/}$(basename "$source_path")"
+          url="${public_url}/${object_key}"
+        elif [ -n "$ENTRYPOINT" ]; then
+          url="${prefix_url}/${ENTRYPOINT}"
+        else
+          url="${prefix_url}/"
+        fi
+
+        # --- TTL tagging (s3 only) -----------------------------------------------
+        ttl_tag=""
+        if [ -n "$TTL_DAYS" ]; then
+          if [ "$PROVIDER" = do-spaces ]; then
+            echo "::warning::ttl-days is ignored for do-spaces — Spaces lifecycle rules filter by prefix, not tags. Add a prefix-based lifecycle rule to the Space instead."
+          else
+            [[ "$TTL_DAYS" =~ ^[1-9][0-9]*$ ]] || fail "ttl-days must be a positive integer, got '$TTL_DAYS'"
+            [[ "$TTL_TAG_KEY" =~ ^[A-Za-z0-9_.:/=+@-]+$ ]] || fail "ttl-tag-key contains unsupported characters: '$TTL_TAG_KEY'"
+            ttl_tag="${TTL_TAG_KEY}=${TTL_DAYS}d"
+          fi
+        fi
+
+        {
+          echo "skip=false"
+          echo "kind=$kind"
+          echo "source=$source_path"
+          echo "endpoint=$endpoint"
+          echo "bucket=$bucket"
+          echo "region=$region"
+          echo "style=$style"
+          echo "acl=$acl"
+          echo "key-prefix=$key_prefix"
+          echo "object-key=$object_key"
+          echo "url=$url"
+          echo "prefix-url=$prefix_url"
+          echo "ttl-tag=$ttl_tag"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "Provider:    $PROVIDER ($style-style, endpoint $endpoint)"
+        echo "Destination: s3://${bucket}/${key_prefix} ($MODE)"
+        echo "Public URL:  $url"
+
+    - name: Validate credentials
+      if: steps.resolve.outputs.skip != 'true'
+      shell: bash
+      env:
+        PROVIDER: ${{ inputs.provider }}
+        ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        set -euo pipefail
+        if [ -z "$ACCESS_KEY_ID" ] || [ -z "$SECRET_ACCESS_KEY" ]; then
+          if [ "$PROVIDER" = do-spaces ]; then p=DO_SPACES; else p=S3; fi
+          echo "::error::Storage credentials are missing. Register this repo in Infisical (project 'homelab', env 'production') so ${p}_ACCESS_KEY_ID and ${p}_SECRET_ACCESS_KEY sync into the repo's Actions secrets, then pass them: access-key-id = secrets.${p}_ACCESS_KEY_ID, secret-access-key = secrets.${p}_SECRET_ACCESS_KEY."
+          exit 1
+        fi
+        if ! command -v aws >/dev/null 2>&1; then
+          echo "::error::aws CLI is not installed on this runner. GitHub-hosted ubuntu runners include it; on self-hosted runners install AWS CLI v2 (https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)."
+          exit 1
+        fi
+
+    - name: Upload
+      if: steps.resolve.outputs.skip != 'true'
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+        AWS_DEFAULT_REGION: ${{ steps.resolve.outputs.region }}
+        KIND: ${{ steps.resolve.outputs.kind }}
+        SOURCE: ${{ steps.resolve.outputs.source }}
+        MODE: ${{ inputs.mode }}
+        ENDPOINT: ${{ steps.resolve.outputs.endpoint }}
+        BUCKET: ${{ steps.resolve.outputs.bucket }}
+        STYLE: ${{ steps.resolve.outputs.style }}
+        ACL: ${{ steps.resolve.outputs.acl }}
+        KEY_PREFIX: ${{ steps.resolve.outputs.key-prefix }}
+        OBJECT_KEY: ${{ steps.resolve.outputs.object-key }}
+        CACHE_CONTROL: ${{ inputs.cache-control }}
+        HTML_CACHE_CONTROL: ${{ inputs.html-cache-control }}
+        TTL_TAG: ${{ steps.resolve.outputs.ttl-tag }}
+        URL: ${{ steps.resolve.outputs.url }}
+      run: |
+        set -euo pipefail
+
+        # Isolate the aws CLI from any profiles/config on a persistent
+        # self-hosted runner: static keys from env only, step-local config file.
+        unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN
+        export AWS_SHARED_CREDENTIALS_FILE=/dev/null
+        config="$(mktemp "${RUNNER_TEMP:-/tmp}/s3-upload-config.XXXXXX")"
+        trap 'rm -f "$config"' EXIT
+        printf '[default]\ns3 =\n    addressing_style = %s\n' "$STYLE" > "$config"
+        export AWS_CONFIG_FILE="$config"
+
+        # aws CLI >= 2.23 sends CRC checksum headers by default, which some
+        # S3-compatible servers (older MinIO, DO Spaces) reject.
+        export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+        export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+
+        common=(--endpoint-url "$ENDPOINT" --no-progress)
+        if [ "$ACL" != none ]; then common+=(--acl "$ACL"); fi
+
+        upload() {
+          if [ "$KIND" = file ]; then
+            aws s3 cp "$SOURCE" "s3://${BUCKET}/${OBJECT_KEY}" "${common[@]}" "$@"
+          elif [ "$MODE" = sync ]; then
+            aws s3 sync "$SOURCE" "s3://${BUCKET}/${KEY_PREFIX}" --delete "${common[@]}" "$@"
+          else
+            aws s3 cp "$SOURCE" "s3://${BUCKET}/${KEY_PREFIX}" --recursive "${common[@]}" "$@"
+          fi
+        }
+
+        cc=()
+        if [ -n "$CACHE_CONTROL" ]; then cc=(--cache-control "$CACHE_CONTROL"); fi
+
+        if [ -n "$HTML_CACHE_CONTROL" ] && [ "$KIND" = dir ]; then
+          # Two passes so HTML and assets get different Cache-Control. With
+          # sync --delete, excluded paths are not deleted, so the two passes
+          # together still mirror the whole tree.
+          upload --exclude '*.html' --exclude '*.htm' ${cc[@]+"${cc[@]}"}
+          upload --exclude '*' --include '*.html' --include '*.htm' --cache-control "$HTML_CACHE_CONTROL"
+        elif [ -n "$HTML_CACHE_CONTROL" ] && [[ "$SOURCE" == *.htm || "$SOURCE" == *.html ]]; then
+          upload --cache-control "$HTML_CACHE_CONTROL"
+        else
+          upload ${cc[@]+"${cc[@]}"}
+        fi
+
+        if [ -n "$TTL_TAG" ]; then
+          # aws s3 cp/sync cannot set tags, so tag in a second, parallel pass.
+          tag_key="${TTL_TAG%%=*}"
+          tag_value="${TTL_TAG#*=}"
+          tagging="TagSet=[{Key=${tag_key},Value=${tag_value}}]"
+          if [ "$KIND" = file ]; then
+            printf '%s\0' "$OBJECT_KEY"
+          else
+            while IFS= read -r -d '' f; do
+              printf '%s\0' "${KEY_PREFIX:+$KEY_PREFIX/}${f#"$SOURCE"/}"
+            done < <(find "$SOURCE" -type f -print0)
+          fi | xargs -0 -P 8 -I{} \
+            aws s3api put-object-tagging --bucket "$BUCKET" --key {} \
+              --tagging "$tagging" --endpoint-url "$ENDPOINT"
+          echo "Tagged objects with ${TTL_TAG}"
+        fi
+
+        echo "Uploaded: $URL"
+        echo "**S3 upload:** [${URL}](${URL})" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment on PR
+      if: inputs.pr-comment != '' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      uses: actions/github-script@v7
+      env:
+        TITLE: ${{ inputs.pr-comment }}
+        BODY: ${{ inputs.pr-comment-body }}
+        URL: ${{ steps.resolve.outputs.url }}
+      with:
+        script: |
+          const { owner, repo } = context.repo;
+          const title = process.env.TITLE;
+          const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+          const marker = `<!-- ci-actions/s3-upload:${slug} -->`;
+          const url = process.env.URL;
+          const lines = [marker, `### ${title}`, ''];
+          if (process.env.BODY) lines.push(process.env.BODY, '');
+          lines.push(url ? `**Link:** [${url}](${url})` : '**Link:** nothing was uploaded (check the run logs)');
+          lines.push(`**Run:** [#${context.runId}](${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId})`);
+          const body = lines.join('\n');
+          const issue_number = context.payload.pull_request.number;
+
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+          } catch (err) {
+            core.warning(`Could not post PR comment (does the job grant 'pull-requests: write'?): ${err.message}`);
+          }
