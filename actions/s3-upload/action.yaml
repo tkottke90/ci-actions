@@ -27,6 +27,16 @@ inputs:
     description: "'copy' uploads and overwrites, leaving other objects alone. 'sync' mirrors a directory: unchanged files are skipped and remote objects missing locally are DELETED under destination."
     required: false
     default: 'copy'
+  exclude:
+    description: >
+      Paths to leave untouched, one glob per line, relative to the source
+      directory and destination prefix (e.g. 'themes/*'). Excluded paths are
+      neither uploaded nor, in sync mode, deleted. Use this when another deploy
+      owns a sub-path of this destination. AWS CLI filter syntax: '*' matches
+      across '/', so 'themes/*' covers everything under themes/. Ignored (with
+      a warning) for a single-file source.
+    required: false
+    default: ''
   access-key-id:
     description: 'Access key — pass secrets.S3_ACCESS_KEY_ID or secrets.DO_SPACES_ACCESS_KEY_ID'
     required: false
@@ -310,8 +320,25 @@ runs:
         HTML_CACHE_CONTROL: ${{ inputs.html-cache-control }}
         TTL_TAG: ${{ steps.resolve.outputs.ttl-tag }}
         URL: ${{ steps.resolve.outputs.url }}
+        EXCLUDE: ${{ inputs.exclude }}
       run: |
         set -euo pipefail
+
+        # exclude: one glob per line; trim whitespace (incl. CR), skip blanks.
+        # Every expansion is quoted, so patterns are never word-split or
+        # glob-expanded by the shell.
+        patterns=()
+        while IFS= read -r line || [ -n "$line" ]; do
+          line="${line#"${line%%[![:space:]]*}"}"
+          line="${line%"${line##*[![:space:]]}"}"
+          if [ -n "$line" ]; then patterns+=("$line"); fi
+        done <<< "$EXCLUDE"
+        if [ "${#patterns[@]}" -gt 0 ] && [ "$KIND" = file ]; then
+          echo "::warning::exclude is ignored for a single-file source"
+          patterns=()
+        fi
+        excl=()
+        for p in ${patterns[@]+"${patterns[@]}"}; do excl+=(--exclude "$p"); done
 
         # Isolate the aws CLI from any profiles/config on a persistent
         # self-hosted runner: static keys from env only, step-local config file.
@@ -330,13 +357,17 @@ runs:
         common=(--endpoint-url "$ENDPOINT" --no-progress)
         if [ "$ACL" != none ]; then common+=(--acl "$ACL"); fi
 
+        # User excludes go LAST on every call: aws CLI filters are evaluated
+        # in order and the last match wins. Otherwise the HTML pass's
+        # --include '*.html' would re-include e.g. themes/index.html, and
+        # sync --delete would delete it.
         upload() {
           if [ "$KIND" = file ]; then
             aws s3 cp "$SOURCE" "s3://${BUCKET}/${OBJECT_KEY}" "${common[@]}" "$@"
           elif [ "$MODE" = sync ]; then
-            aws s3 sync "$SOURCE" "s3://${BUCKET}/${KEY_PREFIX}" --delete "${common[@]}" "$@"
+            aws s3 sync "$SOURCE" "s3://${BUCKET}/${KEY_PREFIX}" --delete "${common[@]}" "$@" ${excl[@]+"${excl[@]}"}
           else
-            aws s3 cp "$SOURCE" "s3://${BUCKET}/${KEY_PREFIX}" --recursive "${common[@]}" "$@"
+            aws s3 cp "$SOURCE" "s3://${BUCKET}/${KEY_PREFIX}" --recursive "${common[@]}" "$@" ${excl[@]+"${excl[@]}"}
           fi
         }
 
@@ -360,11 +391,24 @@ runs:
           tag_key="${TTL_TAG%%=*}"
           tag_value="${TTL_TAG#*=}"
           tagging="TagSet=[{Key=${tag_key},Value=${tag_value}}]"
+          # Excluded local files were not uploaded, so don't tag them. Bash
+          # [[ == ]] with an unquoted pattern matches '*' across '/', like the
+          # aws CLI filters.
+          excluded() {
+            local p
+            for p in ${patterns[@]+"${patterns[@]}"}; do
+              # shellcheck disable=SC2053
+              if [[ $1 == $p ]]; then return 0; fi
+            done
+            return 1
+          }
           if [ "$KIND" = file ]; then
             printf '%s\0' "$OBJECT_KEY"
           else
             while IFS= read -r -d '' f; do
-              printf '%s\0' "${KEY_PREFIX:+$KEY_PREFIX/}${f#"$SOURCE"/}"
+              rel="${f#"$SOURCE"/}"
+              if excluded "$rel"; then continue; fi
+              printf '%s\0' "${KEY_PREFIX:+$KEY_PREFIX/}${rel}"
             done < <(find "$SOURCE" -type f -print0)
           fi | xargs -0 -P 8 -I{} \
             aws s3api put-object-tagging --bucket "$BUCKET" --key {} \

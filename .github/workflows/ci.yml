@@ -70,11 +70,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create fixture
+      # Parent source has a local child/ file that the exclude must skip
+      # (not uploaded, not tagged). The child "site" is deployed separately.
+      - name: Create fixtures
         run: |
-          mkdir -p "$RUNNER_TEMP/s3-smoke"
+          mkdir -p "$RUNNER_TEMP/s3-smoke/child" "$RUNNER_TEMP/s3-smoke-child"
           echo "<p>ci-actions smoke ${GITHUB_SHA}</p>" > "$RUNNER_TEMP/s3-smoke/index.html"
+          echo "<p>must not be uploaded</p>" > "$RUNNER_TEMP/s3-smoke/child/ignored.html"
+          echo "<p>ci-actions child ${GITHUB_SHA}</p>" > "$RUNNER_TEMP/s3-smoke-child/keep.html"
 
+      - name: Seed nested child site
+        id: child
+        uses: ./actions/s3-upload
+        with:
+          provider: s3
+          source: ${{ runner.temp }}/s3-smoke-child/keep.html
+          destination: ci-smoke/ci-actions/child
+          endpoint: ${{ vars.S3_ENDPOINT }}
+          bucket: ${{ vars.S3_BUCKET }}
+          public-url: ${{ vars.S3_PUBLIC_URL }}
+          access-key-id: ${{ secrets.S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+
+      # html-cache-control forces the two-pass upload, whose HTML pass
+      # (--include '*.html') would delete child/keep.html if the user's
+      # exclude were not ordered last.
       - name: Smoke s3-upload (MinIO)
         id: upload
         uses: ./actions/s3-upload
@@ -83,6 +103,9 @@ jobs:
           source: ${{ runner.temp }}/s3-smoke
           destination: ci-smoke/ci-actions
           mode: sync
+          exclude: |
+            child/*
+          html-cache-control: no-cache
           ttl-days: 1
           endpoint: ${{ vars.S3_ENDPOINT }}
           bucket: ${{ vars.S3_BUCKET }}
@@ -94,6 +117,19 @@ jobs:
         env:
           URL: ${{ steps.upload.outputs.url }}
         run: curl -fsS "$URL" | grep -q "$GITHUB_SHA"
+
+      - name: Verify exclude kept the child site and skipped the local child file
+        env:
+          CHILD_URL: ${{ steps.child.outputs.url }}
+          PREFIX_URL: ${{ steps.upload.outputs.prefix-url }}
+        run: |
+          set -euo pipefail
+          curl -fsS "$CHILD_URL" | grep -q "$GITHUB_SHA"
+          code="$(curl -s -o /dev/null -w '%{http_code}' "$PREFIX_URL/child/ignored.html")"
+          if [ "$code" = 200 ]; then
+            echo "::error::child/ignored.html was uploaded despite exclude"
+            exit 1
+          fi
 
   smoke-do-spaces:
     runs-on: ubuntu-latest

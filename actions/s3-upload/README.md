@@ -21,6 +21,8 @@ stored as a GitHub Actions artifact, so there is no `upload-artifact` /
    written to `~/.aws`, safe on persistent self-hosted runners)
    - `mode: copy` — `aws s3 cp` (overwrite, never delete)
    - `mode: sync` — `aws s3 sync --delete` (mirror a directory under a prefix)
+   - `exclude` — leave sub-paths that another deploy owns untouched (neither
+     uploaded nor deleted)
 3. Optionally sets separate `Cache-Control` for HTML vs. other files
 4. Optionally tags objects `ttl=<N>d` for a MinIO lifecycle rule (`s3` only)
 5. Writes the URL to the job summary and, optionally, a sticky PR comment
@@ -90,6 +92,10 @@ jobs:
 Mirrors `public/` into a fixed prefix. HTML is revalidated on every request
 so deploys show up immediately; hashed assets can be cached long-term.
 
+`sync` deletes everything under `destination` that isn't in the source,
+except paths listed in `exclude`. If other sites live under this prefix, see
+[Site that hosts other sites under sub-paths](#site-that-hosts-other-sites-under-sub-paths).
+
 ```yaml
       - run: npm run build
 
@@ -112,6 +118,44 @@ so deploys show up immediately; hashed assets can be cached long-term.
 To sync a site to the root of a dedicated Space, set `destination: /`
 explicitly. `sync` refuses an empty destination because `--delete` would
 remove everything else in the bucket.
+
+### Site that hosts other sites under sub-paths
+
+When one site is deployed inside another site's prefix (for example
+`personal_website/themes` inside `personal_website`), the parent's `sync`
+would delete the nested site on every deploy, because its build output has
+no `themes/` directory. The parent excludes that sub-path:
+
+```yaml
+# parent site
+- uses: tkottke90/ci-actions/actions/s3-upload@v1.2.0
+  with:
+    provider: do-spaces
+    source: public
+    destination: personal_website
+    mode: sync
+    exclude: |
+      themes/*
+    # ...bucket/region/keys as in the static-site recipe
+
+# nested site (another repo)
+- uses: tkottke90/ci-actions/actions/s3-upload@v1.2.0
+  with:
+    provider: do-spaces
+    source: site
+    destination: personal_website/themes
+    mode: sync
+    # ...
+```
+
+The rule: the deploy that is **higher** in the prefix tree carries the
+exclude. Each new nested site adds a line to the parent's `exclude`. The
+nested site needs nothing extra, since its prefix contains only its own
+files.
+
+Patterns use AWS CLI filter syntax, relative to the source directory and
+`destination` (no leading `/`). `*` matches across `/`, so `themes/*` covers
+everything under `themes/`. `?` and `[seq]` also work.
 
 ### A single HTML document (either provider)
 
@@ -143,7 +187,8 @@ version instead of overwriting.
 | `source` | — (required) | Local file or directory |
 | `destination` | `''` | Key prefix; `/` = bucket root (explicit) |
 | `unique-suffix` | `false` | Append `/<UTC timestamp>-<short sha>` |
-| `mode` | `copy` | `copy` (overwrite) or `sync` (mirror, **deletes** missing files under `destination`) |
+| `mode` | `copy` | `copy` (overwrite) or `sync` (mirror, **deletes** everything under `destination` not in the source, except `exclude` paths) |
+| `exclude` | `''` | One glob per line, relative to source and `destination` (e.g. `themes/*`); excluded paths are neither uploaded nor deleted. AWS CLI filter syntax: `*` matches across `/`. Ignored with a warning for a single-file source |
 | `access-key-id` | — | `secrets.S3_ACCESS_KEY_ID` / `secrets.DO_SPACES_ACCESS_KEY_ID` |
 | `secret-access-key` | — | `secrets.S3_SECRET_ACCESS_KEY` / `secrets.DO_SPACES_SECRET_ACCESS_KEY` |
 | `bucket` | `$S3_BUCKET` / `$DO_SPACES_BUCKET` | Bucket / Space name |
