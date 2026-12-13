@@ -2,8 +2,10 @@ name: Actions CI
 
 # Self-check for the reusable actions in this repo:
 # - lint: actionlint (+ shellcheck on embedded run blocks) — runs anywhere
-# - smoke: exercises both composites against the live Verdaccio/Zot registries,
-#   which requires LAN-internal hostnames — runs on the self-hosted runner
+# - smoke: exercises setup-npm/setup-docker against the live Verdaccio/Zot
+#   registries, which requires LAN-internal hostnames — runs on the self-hosted runner
+# - smoke-s3 / smoke-do-spaces: exercise s3-upload against MinIO (self-hosted)
+#   and DO Spaces (GitHub-hosted); skipped until their vars are synced
 #
 # SECURITY: the smoke job must NEVER run on pull_request. This is a public
 # repo; a PR-triggered job on a self-hosted runner lets any fork execute
@@ -56,3 +58,72 @@ jobs:
       - name: Log out of Zot
         if: always()
         run: docker logout "$ZOT_HOST" || true
+
+  # Uploads a tiny fixture to a fixed ci-smoke/ prefix (overwritten each run,
+  # so nothing accumulates) and fetches it back via the returned public URL.
+  # Skipped until Infisical has synced the vars into this repo.
+  smoke-s3:
+    runs-on: self-hosted
+    needs: lint
+    # Never run on pull_request — see security note at top.
+    if: github.event_name != 'pull_request' && vars.S3_ENDPOINT != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/s3-smoke"
+          echo "<p>ci-actions smoke ${GITHUB_SHA}</p>" > "$RUNNER_TEMP/s3-smoke/index.html"
+
+      - name: Smoke s3-upload (MinIO)
+        id: upload
+        uses: ./actions/s3-upload
+        with:
+          provider: s3
+          source: ${{ runner.temp }}/s3-smoke
+          destination: ci-smoke/ci-actions
+          mode: sync
+          ttl-days: 1
+          endpoint: ${{ vars.S3_ENDPOINT }}
+          bucket: ${{ vars.S3_BUCKET }}
+          public-url: ${{ vars.S3_PUBLIC_URL }}
+          access-key-id: ${{ secrets.S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+
+      - name: Verify public URL serves the fixture
+        env:
+          URL: ${{ steps.upload.outputs.url }}
+        run: curl -fsS "$URL" | grep -q "$GITHUB_SHA"
+
+  smoke-do-spaces:
+    runs-on: ubuntu-latest
+    needs: lint
+    # Never run on pull_request — see security note at top.
+    if: github.event_name != 'pull_request' && vars.DO_SPACES_BUCKET != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/s3-smoke"
+          echo "<p>ci-actions smoke ${GITHUB_SHA}</p>" > "$RUNNER_TEMP/s3-smoke/index.html"
+
+      - name: Smoke s3-upload (DO Spaces)
+        id: upload
+        uses: ./actions/s3-upload
+        with:
+          provider: do-spaces
+          source: ${{ runner.temp }}/s3-smoke
+          destination: ci-smoke/ci-actions
+          mode: sync
+          html-cache-control: no-cache
+          bucket: ${{ vars.DO_SPACES_BUCKET }}
+          region: ${{ vars.DO_SPACES_REGION }}
+          access-key-id: ${{ secrets.DO_SPACES_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.DO_SPACES_SECRET_ACCESS_KEY }}
+
+      # Reads the origin URL (no public-url) so a CDN cache can't serve a stale copy.
+      - name: Verify public URL serves the fixture
+        env:
+          URL: ${{ steps.upload.outputs.url }}
+        run: curl -fsS "$URL" | grep -q "$GITHUB_SHA"
